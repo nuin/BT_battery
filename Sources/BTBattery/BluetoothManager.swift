@@ -12,11 +12,52 @@ enum DeviceConnectionState {
     case ready
 }
 
+enum DeviceType {
+    case keyboard
+    case mouse
+    case trackpad
+    case headphones
+    case gameController
+    case unknown
+
+    var iconName: String {
+        switch self {
+        case .keyboard: return "keyboard"
+        case .mouse: return "computermouse"
+        case .trackpad: return "trackpad"
+        case .headphones: return "headphones"
+        case .gameController: return "gamecontroller"
+        case .unknown: return "wave.3.right.circle"
+        }
+    }
+
+    static func from(name: String) -> DeviceType {
+        let lowercased = name.lowercased()
+        if lowercased.contains("keyboard") || lowercased.contains("keychron") {
+            return .keyboard
+        }
+        if lowercased.contains("mouse") || lowercased.contains("mx master") || lowercased.contains("mx anywhere") {
+            return .mouse
+        }
+        if lowercased.contains("trackpad") {
+            return .trackpad
+        }
+        if lowercased.contains("airpod") || lowercased.contains("headphone") || lowercased.contains("beats") {
+            return .headphones
+        }
+        if lowercased.contains("controller") || lowercased.contains("gamepad") {
+            return .gameController
+        }
+        return .unknown
+    }
+}
+
 struct PeripheralInfo: Identifiable {
     let id: UUID
     var name: String
     var batteryLevel: Int?
     var state: DeviceConnectionState = .disconnected
+    var deviceType: DeviceType = .unknown
 }
 
 class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
@@ -27,8 +68,14 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     
     // Battery Service UUID
     private let batteryServiceUUID = CBUUID(string: "180F")
+    // HID Service UUID
+    private let hidServiceUUID = CBUUID(string: "1812")
     // Battery Level Characteristic UUID
     private let batteryLevelCharacteristicUUID = CBUUID(string: "2A19")
+
+    private var ioKitManager = IOKitManager()
+    private var ioKitTimer: Timer?
+    private var rescanTimer: Timer?
 
     override init() {
         super.init()
@@ -36,33 +83,114 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     func startScanning() {
-        if centralManager.state == .poweredOn {
-            // 1. Retrieve devices already connected to the system that have the Battery Service
-            let connectedPeripherals = centralManager.retrieveConnectedPeripherals(withServices: [batteryServiceUUID])
-            for peripheral in connectedPeripherals {
+        guard centralManager.state == .poweredOn else { return }
+
+        // Stop any existing scan
+        centralManager.stopScan()
+
+        // 1. Retrieve devices already connected to the system
+        let connectedPeripherals = centralManager.retrieveConnectedPeripherals(withServices: [batteryServiceUUID, hidServiceUUID])
+        for peripheral in connectedPeripherals {
+            connect(to: peripheral)
+        }
+
+        // 2. Scan for devices advertising Battery or HID Service
+        centralManager.scanForPeripherals(withServices: [batteryServiceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+
+        // 3. Start IOKit polling for Apple devices (Trackpad, etc.)
+        startIOKitPolling()
+
+        // 4. Start periodic rescan for newly connected devices
+        startPeriodicRescan()
+    }
+
+    private func startPeriodicRescan() {
+        rescanTimer?.invalidate()
+        rescanTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            self?.rescanForNewDevices()
+        }
+    }
+
+    private func rescanForNewDevices() {
+        guard centralManager.state == .poweredOn else { return }
+
+        // Re-check system-connected peripherals for any new devices
+        let connectedPeripherals = centralManager.retrieveConnectedPeripherals(withServices: [batteryServiceUUID, hidServiceUUID])
+        for peripheral in connectedPeripherals {
+            // Only connect if we don't already have this device
+            if !discoveredPeripherals.keys.contains(peripheral.identifier) {
                 connect(to: peripheral)
             }
-            
-            // 2. Scan only for devices advertising the Battery Service
-            // This prevents connecting to random devices and causing interference
-            centralManager.scanForPeripherals(withServices: [batteryServiceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        }
+    }
+
+    private func startIOKitPolling() {
+        ioKitTimer?.invalidate()
+        ioKitTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+            self?.fetchIOKitDevices()
+        }
+        fetchIOKitDevices()
+    }
+
+    private func fetchIOKitDevices() {
+        let ioDevices = ioKitManager.getConnectedDevices()
+
+        DispatchQueue.main.async {
+            for device in ioDevices {
+                if let index = self.peripherals.firstIndex(where: { $0.name == device.name }) {
+                    // Update existing device's battery level
+                    self.peripherals[index].batteryLevel = device.batteryLevel
+                    self.peripherals[index].state = .ready
+                } else {
+                    // New device from IOKit
+                    let deviceType = DeviceType.from(name: device.name)
+                    let newPeripheral = PeripheralInfo(
+                        id: device.id,
+                        name: device.name,
+                        batteryLevel: device.batteryLevel,
+                        state: .ready,
+                        deviceType: deviceType
+                    )
+                    self.peripherals.append(newPeripheral)
+                }
+            }
         }
     }
     
     private func connect(to peripheral: CBPeripheral) {
-        if discoveredPeripherals[peripheral.identifier] == nil {
-            discoveredPeripherals[peripheral.identifier] = peripheral
-            peripheral.delegate = self
-            
-            let name = peripheral.name ?? "Unknown Device"
-            let newPeripheral = PeripheralInfo(id: peripheral.identifier, name: name, batteryLevel: nil, state: .connecting)
-            
-            DispatchQueue.main.async {
-                self.peripherals.append(newPeripheral)
+        let name = peripheral.name ?? "Unknown Device"
+
+        // Store reference
+        discoveredPeripherals[peripheral.identifier] = peripheral
+        peripheral.delegate = self
+
+        // Check if already in our list
+        if let index = peripherals.firstIndex(where: { $0.id == peripheral.identifier }) {
+            // Already tracked - just reconnect if needed
+            if peripheral.state != .connected {
+                centralManager.connect(peripheral, options: nil)
+                DispatchQueue.main.async {
+                    self.peripherals[index].state = .connecting
+                }
             }
-            
-            centralManager.connect(peripheral, options: nil)
+            return
         }
+
+        // Check if exists by name (from IOKit maybe)
+        if peripherals.contains(where: { $0.name == name }) {
+            // Already have this device by name, skip
+            return
+        }
+
+        // New device
+        let deviceType = DeviceType.from(name: name)
+        let newPeripheral = PeripheralInfo(id: peripheral.identifier, name: name, batteryLevel: nil, state: .connecting, deviceType: deviceType)
+
+        DispatchQueue.main.async {
+            self.peripherals.append(newPeripheral)
+        }
+
+        centralManager.connect(peripheral, options: nil)
     }
     private func updatePeripheral(_ uuid: UUID, update: @escaping (inout PeripheralInfo) -> Void) {
         DispatchQueue.main.async {

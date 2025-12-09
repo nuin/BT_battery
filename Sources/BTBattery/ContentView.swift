@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var bluetoothManager = BluetoothManager()
+    @State private var showAllDevices = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -10,6 +11,22 @@ struct ContentView: View {
                 Text("Bluetooth Battery")
                     .font(.system(size: 20, weight: .semibold, design: .rounded))
                 Spacer()
+                
+                Toggle("Show All", isOn: $showAllDevices)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.caption)
+                
+                Button(action: {
+                    bluetoothManager.startScanning()
+                }) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14))
+                }
+                .buttonStyle(.borderless)
+                .help("Refresh Devices")
+                .padding(.leading, 4)
+                
                 if bluetoothManager.peripherals.isEmpty {
                     ProgressView()
                         .scaleEffect(0.6)
@@ -34,7 +51,12 @@ struct ContentView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 12) {
-                        ForEach(bluetoothManager.peripherals.filter { $0.state == .ready || $0.state == .connected || $0.state == .discoveringServices }) { peripheral in
+                        ForEach(bluetoothManager.peripherals.filter { 
+                            showAllDevices || 
+                            $0.state == .ready || 
+                            $0.state == .connected || 
+                            $0.state == .discoveringServices 
+                        }) { peripheral in
                             DeviceRow(peripheral: peripheral)
                         }
                     }
@@ -52,17 +74,17 @@ struct ContentView: View {
 
 struct DeviceRow: View {
     let peripheral: PeripheralInfo
-    
+
     var body: some View {
         HStack(spacing: 8) {
             ZStack {
                 Circle()
-                    .fill(Color.blue.opacity(0.1))
+                    .fill(Color.blue)
                     .frame(width: 32, height: 32)
-                
-                Image(systemName: "antenna.radiowaves.left.and.right")
-                    .foregroundColor(peripheral.state == .ready ? .green : .blue)
-                    .font(.system(size: 14))
+
+                Image(systemName: peripheral.deviceType.iconName)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.white)
             }
             
             VStack(alignment: .leading, spacing: 1) {
@@ -122,16 +144,16 @@ struct DeviceRow: View {
 
     func batteryColor(for level: Int) -> Color {
         switch level {
-        case 0..<10: return .red
-        case 10..<30: return .orange
+        case 0...15: return .red
+        case 16...30: return .orange
         default: return .green
         }
     }
-    
+
     func batteryIcon(for level: Int) -> String {
         switch level {
-        case 0...10: return "battery.0"
-        case 11...35: return "battery.25"
+        case 0...15: return "battery.0"
+        case 16...35: return "battery.25"
         case 36...60: return "battery.50"
         case 61...85: return "battery.75"
         default: return "battery.100"

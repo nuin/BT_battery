@@ -51,6 +51,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.dockTile.display()
             NSApplication.shared.applicationIconImage = image
         }
+        
+        // Bring app to front
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc func showApp() {
